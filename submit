@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 from urllib.error import URLError
 from urllib.parse import urlencode, urljoin, urlparse, urlunparse, parse_qsl, unquote
-from urllib.request import urlopen, getproxies, proxy_bypass
+from urllib.request import ProxyHandler, build_opener, getproxies, proxy_bypass
 
 
 def _venv_python_candidates() -> List[Path]:
@@ -92,6 +92,8 @@ def _curl_cffi_install_hint() -> str:
 
 VERSION = "1.2.0"
 APP_NAME = "qoj-xcpc"
+SUBMIT_CLI = "submit" if os.name == "nt" else "./submit"
+SUBMIT_PYTHON_CLI = "submit" if os.name == "nt" else "python3 submit"
 DEFAULT_SITE = "https://qoj.ac"
 CF_SITE = "https://codeforces.com"
 CONTEST_FILE = ".qoj.json"
@@ -373,9 +375,9 @@ def select_oj(name: str) -> str:
     cfg["site"] = site
     save_global(cfg)
     ok(f"已选择 {oj_label(site)}  ({site})")
-    info("绑定比赛:  ./submit <比赛id>")
+    info(f"绑定比赛:  {SUBMIT_CLI} <比赛id>")
     if is_codeforces(site):
-        info("Gym:           ./submit gym <比赛id>")
+        info(f"Gym:           {SUBMIT_CLI} gym <比赛id>")
     return site
 
 
@@ -385,7 +387,7 @@ def cmd_oj(args: argparse.Namespace) -> None:
         cfg = load_global()
         site = (cfg.get("site") or DEFAULT_SITE).rstrip("/")
         ok(f"当前 OJ: {oj_label(site)}  ({site})")
-        info("切换:  ./submit qoj   或   ./submit cf")
+        info(f"切换:  {SUBMIT_CLI} qoj   或   {SUBMIT_CLI} cf")
         return
     select_oj(name)
 
@@ -915,7 +917,7 @@ class Client:
                             + _curl_cffi_install_hint()
                         )
                     die(
-                        "被 Cloudflare 拦截。请重新执行 ./submit login"
+                        f"被 Cloudflare 拦截。请重新执行 {SUBMIT_CLI} login"
                         "（必须用弹出的 Firefox 过验证，不要用自动化窗口）"
                     )
                 return status, current, text
@@ -939,12 +941,12 @@ class Client:
                 if is_post and not handshake_ok:
                     die(
                         "提交请求超时。代码可能已经交上去了，请先查，不要连点:\n"
-                        "  ./submit status"
+                        f"  {SUBMIT_CLI} status"
                     )
                 if is_post:
                     die(
                         "提交时 TLS 握手一直超时。代码多半没交上去，请再试一次；\n"
-                        "不确定的话先: ./submit status"
+                        f"不确定的话先: {SUBMIT_CLI} status"
                     )
                 die(f"网络错误: {getattr(exc, 'reason', exc)}")
         if not fatal:
@@ -2177,7 +2179,7 @@ def make_client(cfg: dict, contest: Optional[dict] = None, debug: bool = False) 
     cookie = acc.get("cookie") or ""
     ua = acc.get("user_agent") or cfg.get("user_agent") or DEFAULT_UA
     if not cookie:
-        hint = "python3 submit login cf" if is_codeforces(str(site)) else "python3 submit login"
+        hint = f"{SUBMIT_PYTHON_CLI} login" + (" cf" if is_codeforces(str(site)) else "")
         die(
             f"尚未登录 {site}。先运行: {hint}\n"
             f"配置文件: {global_config_path()}"
@@ -2198,7 +2200,7 @@ def require_contest() -> Tuple[Path, dict]:
     except EOFError:
         uid = ""
     if not uid:
-        die("需要比赛 UID。先执行: python3 submit 1234")
+        die(f"需要比赛 UID。先执行: {SUBMIT_PYTHON_CLI} 1234")
     data = bind_contest(uid)
     return Path.cwd() / CONTEST_FILE, data
 
@@ -2248,7 +2250,7 @@ def _wait_html_logged_in(get_html_url, timeout: int = 900) -> Tuple[str, str]:
         if looks_logged_in(last_html, last_url):
             return last_html, last_url
         time.sleep(0.7)
-    die("等待登录超时（15 分钟）。请重新执行 ./submit login")
+    die(f"等待登录超时（15 分钟）。请重新执行 {SUBMIT_CLI} login")
     raise AssertionError
 
 
@@ -2576,36 +2578,30 @@ def _cdp_rpc(sock: socket.socket, msg_id: int, method: str, params: Optional[dic
 
 
 def _cdp_http_json(port: int, path: str):
-    with urlopen(f"http://127.0.0.1:{port}{path}", timeout=3) as resp:
+    with build_opener(ProxyHandler({})).open(f"http://127.0.0.1:{port}{path}", timeout=3) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _cdp_harvest(port: int) -> Tuple[str, str, str]:
+def _cdp_harvest(port: int, site: str) -> Tuple[str, str, str]:
     targets = _cdp_http_json(port, "/json/list")
-    page = None
-    for item in targets:
-        if item.get("type") == "page" and "qoj" in (item.get("url") or "").lower():
-            page = item
-            break
+    site_host = account_key(site)
+    site_port = urlparse(site).port
+    page = next(
+        (
+            item for item in targets
+            if item.get("type") == "page"
+            and item.get("webSocketDebuggerUrl")
+            and account_key(item.get("url") or "") == site_host
+            and urlparse(item["url"]).port == site_port
+        ),
+        None,
+    )
     if page is None:
-        for item in targets:
-            if item.get("type") == "page" and item.get("webSocketDebuggerUrl"):
-                page = item
-                break
-    if not page or not page.get("webSocketDebuggerUrl"):
-        raise RuntimeError("没有可用的页面调试端口")
+        raise RuntimeError("没有找到当前 OJ 的浏览器标签页")
     sock = _ws_connect(page["webSocketDebuggerUrl"])
     try:
-        cookies = []
-        for method, params in (
-            ("Network.getAllCookies", None),
-            ("Storage.getCookies", None),
-        ):
-            ret = _cdp_rpc(sock, 1, method, params)
-            result = ret.get("result") or {}
-            cookies = result.get("cookies") or []
-            if cookies:
-                break
+        ret = _cdp_rpc(sock, 1, "Network.getCookies", {"urls": [site + "/", page["url"]]})
+        cookies = (ret.get("result") or {}).get("cookies") or []
         ua_ret = _cdp_rpc(
             sock,
             2,
@@ -2922,6 +2918,12 @@ def _browser_binaries() -> List[Tuple[str, str]]:
         "/usr/bin/chromium",
         "/usr/bin/chromium-browser",
     ]
+    if os.name == "nt":
+        chrome_paths.extend(
+            str(Path(root) / "Google" / "Chrome" / "Application" / "chrome.exe")
+            for key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")
+            if (root := os.environ.get(key))
+        )
     ranked: List[Tuple[int, str, str]] = []
     for path in firefox_paths:
         if not path:
@@ -3183,9 +3185,14 @@ def _kill_stale_login_browsers() -> None:
 
 
 def _start_ua_sniffer() -> Tuple[object, dict]:
-    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     captured = {"ua": ""}
+
+    class SnifferServer(ThreadingHTTPServer):
+        def handle_error(self, request, client_address):
+            if not isinstance(sys.exc_info()[1], ConnectionError):
+                super().handle_error(request, client_address)
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -3204,7 +3211,7 @@ def _start_ua_sniffer() -> Tuple[object, dict]:
         def log_message(self, *_args):
             return
 
-    httpd = HTTPServer(("127.0.0.1", 0), Handler)
+    httpd = SnifferServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd, captured
 
@@ -3243,10 +3250,11 @@ def _start_real_browser(
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-dev-shm-usage",
-            "--no-sandbox",
             "--new-window",
             url,
         ]
+        if os.name != "nt":
+            cmd.insert(-2, "--no-sandbox")
     if extra_url:
         cmd.append(extra_url)
     if is_codeforces(site):
@@ -3264,7 +3272,7 @@ def _start_real_browser(
 
 def _login_real_browser(site: str) -> Optional[Tuple[str, str, str]]:
     if not _linux_display_ok():
-        warn("当前没有图形界面。请在虚拟机桌面终端运行 python3 submit login")
+        warn(f"当前没有图形界面。请在虚拟机桌面终端运行 {SUBMIT_PYTHON_CLI} login")
         return None
     binaries = _browser_binaries()
     if not binaries:
@@ -3280,12 +3288,17 @@ def _login_real_browser(site: str) -> Optional[Tuple[str, str, str]]:
     elif "qoj" in host:
         needles = [host, "qoj.ac"]
 
-    httpd, captured = _start_ua_sniffer()
+    httpd = None
+    captured = {}
     try:
         for kind, binary in binaries:
             port = _free_port()
             isolated = True
+            sniff_url = ""
             if kind == "firefox":
+                if httpd is None:
+                    httpd, captured = _start_ua_sniffer()
+                sniff_url = f"http://127.0.0.1:{httpd.server_address[1]}/"
                 default_profile = _firefox_default_profile(binary, host)
                 if default_profile:
                     profile = default_profile
@@ -3295,14 +3308,13 @@ def _login_real_browser(site: str) -> Optional[Tuple[str, str, str]]:
                     warn("没有找到日常 Firefox 配置，改用独立配置（可能被 Cloudflare 拦截）")
             else:
                 profile = Path.home() / ".local" / "share" / "qoj-xcpc" / "chromium-profile"
-            sniff_url = f"http://127.0.0.1:{httpd.server_address[1]}/"
             ff_ua = _firefox_user_agent(binary, profile) if kind == "firefox" else DEFAULT_UA
             info(f"正在打开普通 {kind}")
             info(f"  程序: {binary}")
             info(f"  配置: {profile}")
             if is_codeforces(site):
-                info("会用你平时的 Firefox 打开 Codeforces。请在窗口里完成 Cloudflare，再点右上角 Enter 登录")
-                info("不要关那个窗口，登录成功后脚本会自动继续（不会关掉你的 Firefox）")
+                info("请在打开的浏览器窗口完成验证，再点右上角 Enter 登录 Codeforces")
+                info("请保留窗口，检测到登录后脚本会自动继续")
                 try:
                     import curl_cffi  # noqa: F401
                 except ImportError:
@@ -3311,8 +3323,7 @@ def _login_real_browser(site: str) -> Optional[Tuple[str, str, str]]:
                         + _curl_cffi_install_hint()
                     )
             else:
-                info("会用你平时的 Firefox 打开站点首页。已登录则直接读取，否则请在窗口里登录")
-                info("不要关那个窗口，登录成功后脚本会自动继续（不会关掉你的 Firefox）")
+                info("请在打开的浏览器窗口登录 QOJ，脚本会自动检测登录状态")
             try:
                 proc, log_path = _start_real_browser(
                     kind, binary, site, profile, port, extra_url=sniff_url, isolated=isolated
@@ -3352,7 +3363,7 @@ def _login_real_browser(site: str) -> Optional[Tuple[str, str, str]]:
                     cookie = ua = html = ""
                     if cdp_ok:
                         try:
-                            cookie, ua, html = _cdp_harvest(port)
+                            cookie, ua, html = _cdp_harvest(port, site)
                         except Exception:
                             cdp_ok = _wait_debug_port(port, proc, seconds=1)
                     if not cookie and kind == "firefox":
@@ -3403,10 +3414,11 @@ def _login_real_browser(site: str) -> Optional[Tuple[str, str, str]]:
                     except Exception:
                         pass
     finally:
-        try:
-            httpd.shutdown()
-        except Exception:
-            pass
+        if httpd is not None:
+            try:
+                httpd.shutdown()
+            finally:
+                httpd.server_close()
     return None
 
 
@@ -3421,9 +3433,9 @@ def login_via_browser(site: str) -> Tuple[str, str, str]:
         elif cookie_names(cookie).get("UOJSESSID") or looks_logged_in(html):
             info("已用普通浏览器完成登录")
             return cookie, ua, html
-    hint = "python3 submit login cf" if is_codeforces(site) else "python3 submit login"
+    hint = f"{SUBMIT_PYTHON_CLI} login" + (" cf" if is_codeforces(site) else "")
     die(
-        f"未能用普通 Firefox 登录。请关掉弹出窗口后重试:\n"
+        f"未能用浏览器登录。请关掉弹出窗口后重试:\n"
         f"  {hint}\n"
         "不要用带“自动化控制”提示的窗口。"
     )
@@ -3452,7 +3464,7 @@ def _finalize_login(
         if not logged:
             die(
                 "还没有登录 Codeforces。请在弹出窗口右上角点 Enter 登录后，再执行:\n"
-                "  python3 submit login cf"
+                f"  {SUBMIT_PYTHON_CLI} login cf"
             )
         if _is_cloudflare_block(page) and logged:
             warn("命令行页面仍像 Cloudflare，但浏览器 Cookie 已是登录态，先保存会话")
@@ -3483,7 +3495,7 @@ def _finalize_login(
         if not looks_logged_in(page, url, expect=expect):
             die(
                 "浏览器里看起来已经登录，但命令行请求仍未带上会话。\n"
-                "请再试一次 ./submit login，或确认弹出的窗口里确实登录成功。"
+                f"请再试一次 {SUBMIT_CLI} login，或确认弹出的窗口里确实登录成功。"
             )
     username = extract_username(page) or expect or get_account(cfg, site).get("username") or ""
     save_account(cfg, site, client.cookie_header() or cookie, ua, username)
@@ -3601,7 +3613,7 @@ def cmd_login(args: argparse.Namespace) -> None:
         return
 
     if is_codeforces(site):
-        die("Codeforces 请用窗口登录:  python3 submit login cf")
+        die(f"Codeforces 请用窗口登录:  {SUBMIT_PYTHON_CLI} login cf")
 
     username = args.username or input("用户名: ").strip()
     password = args.password or getpass.getpass("密码: ")
@@ -3629,7 +3641,7 @@ def cmd_login(args: argparse.Namespace) -> None:
     if resp.strip() != "ok":
         die(
             "用户名密码登录失败（QOJ 有 Cloudflare）。请改用窗口登录:\n"
-            f"  python submit login\n服务器返回: {resp.strip()[:200]!r}"
+            f"  {SUBMIT_PYTHON_CLI} login\n服务器返回: {resp.strip()[:200]!r}"
         )
     status, url, home = client.get("/")
     handle = extract_username(home) or username
@@ -3657,7 +3669,7 @@ def cmd_logout(args: argparse.Namespace) -> None:
         ok(f"已退出 {old} @ {account_key(site)}")
     else:
         ok(f"已清除 {account_key(site)} 本地登录")
-    info("换账号:  python3 submit login")
+    info(f"换账号:  {SUBMIT_PYTHON_CLI} login")
 
 
 def cmd_whoami(args: argparse.Namespace) -> None:
@@ -3668,13 +3680,13 @@ def cmd_whoami(args: argparse.Namespace) -> None:
     cfg = load_global()
     site = (cfg.get("site") or DEFAULT_SITE).rstrip("/")
     acc = get_account(cfg, site)
-    hint = "python3 submit login cf" if is_codeforces(site) else "python3 submit login"
+    hint = f"{SUBMIT_PYTHON_CLI} login" + (" cf" if is_codeforces(site) else "")
     if not acc.get("cookie"):
         die(f"{account_key(site)} 未登录。请先: {hint}")
     username = acc.get("username") or cookie_names(acc["cookie"]).get("uoj_username") or ""
     if not getattr(args, "check", False):
         ok(f"{username or '(未知账号)'} @ {site}（本地记录，未联网验证）")
-        info("验证登录是否有效: ./submit whoami --check")
+        info(f"验证登录是否有效: {SUBMIT_CLI} whoami --check")
         return
     client = Client(site, cookie=acc["cookie"],
                     user_agent=acc.get("user_agent") or cfg.get("user_agent") or DEFAULT_UA,
@@ -3746,11 +3758,11 @@ def bind_contest(
         if not looks_logged_in(page, url, expect=expect) and (
             "/login" in url or "/enter" in url
         ):
-            hint = "python3 submit login cf" if is_codeforces(site) else "python3 submit login"
+            hint = f"{SUBMIT_PYTHON_CLI} login" + (" cf" if is_codeforces(site) else "")
             die(f"未登录或 Cookie 失效，请先 {hint}")
         problems = parse_contest_problems(page, site, contest_id, kind)
         if not problems:
-            hint = "python3 submit login cf" if is_codeforces(site) else "python3 submit login"
+            hint = f"{SUBMIT_PYTHON_CLI} login" + (" cf" if is_codeforces(site) else "")
             die(f"没有解析到题目。请确认已经登录（{hint}），且比赛 UID 正确")
         name = parse_contest_name(page, site, contest_id)
     expect = get_account(cfg, site).get("username") or ""
@@ -3783,7 +3795,7 @@ def bind_contest(
             info(f"提交命令: {copied}")
         _print_problems(problems)
         print()
-        info("接下来:  python3 submit a.cpp")
+        info(f"接下来:  {SUBMIT_PYTHON_CLI} a.cpp")
     return data
 
 
@@ -3897,11 +3909,11 @@ def _explain_missing_submit(
     if title:
         lines.append(f"页面标题: {title}")
     if _is_cloudflare_block(page):
-        lines.append("原因: Cloudflare 拦截。请重新: python3 submit login")
+        lines.append(f"原因: Cloudflare 拦截。请重新: {SUBMIT_PYTHON_CLI} login")
     elif "/login" in (url or "") or re.search(r'id=["\']form-login["\']', page, re.I):
-        lines.append("原因: 未登录或 Cookie 已过期。请先: python3 submit login")
+        lines.append(f"原因: 未登录或 Cookie 已过期。请先: {SUBMIT_PYTHON_CLI} login")
     elif not looks_logged_in(page, url, expect=expect):
-        lines.append("原因: 页面看起来未登录。请: python3 submit whoami")
+        lines.append(f"原因: 页面看起来未登录。请: {SUBMIT_PYTHON_CLI} whoami")
     else:
         lines.append("题目页没有提交表单。请用浏览器打开题目，确认能看到 Submit。")
         lines.append(f"  {url}")
@@ -3964,7 +3976,7 @@ def short_verdict(value: str) -> str:
 
 def validate_submission_page(status: int, url: str, page: str) -> None:
     if re.search(r"/(?:login|enter)(?:[/?#]|$)", url):
-        raise OSError("登录已失效，请运行 ./submit login")
+        raise OSError(f"登录已失效，请运行 {SUBMIT_CLI} login")
     if _is_cloudflare_block(page):
         raise OSError("提交列表被 Cloudflare 拦截，请重新登录")
     if status != 200:
@@ -3978,7 +3990,7 @@ def fetch_all_contest_submissions(client: Client, contest: dict, limit: int = 0)
     base = str(contest["contest_url"]).rstrip("/") + ("/my" if cf else "/submissions")
     username = str(contest.get("username") or "")
     if not cf and not username:
-        raise OSError("无法确定当前账号，请运行 ./submit login")
+        raise OSError(f"无法确定当前账号，请运行 {SUBMIT_CLI} login")
     first = base if cf else base + "?" + urlencode({"submitter": username})
     queue, visited, seen, rows = [first], set(), set(), []
     parser = parse_cf_submission_rows if cf else parse_submission_rows
@@ -4371,22 +4383,22 @@ def _load_submit_context(
             if _is_cloudflare_block(page):
                 continue
             if not looks_logged_in(page, url, expect=expect) and "/enter" in (url or ""):
-                die("未登录或 Cookie 已过期。请先: python3 submit login cf")
+                die(f"未登录或 Cookie 已过期。请先: {SUBMIT_PYTHON_CLI} login cf")
             if extract_csrf(page) or extract_token(page):
                 return submit_url, status, url, page, [], False, "", None
         status, url, page = last
         if _is_cloudflare_block(page):
-            die("被 Cloudflare 拦截。请重新: python3 submit login cf")
+            die(f"被 Cloudflare 拦截。请重新: {SUBMIT_PYTHON_CLI} login cf")
         if not looks_logged_in(page, url, expect=expect) and "/enter" in (url or ""):
-            die("未登录或 Cookie 已过期。请先: python3 submit login cf")
+            die(f"未登录或 Cookie 已过期。请先: {SUBMIT_PYTHON_CLI} login cf")
         return submit_url, status, url, page, [], False, "", None
     problem_url, status, url, page = _fetch_problem_submit_page(
         client, contest, problem, on_fetch=on_fetch
     )
     if _is_cloudflare_block(page):
-        die("被 Cloudflare 拦截。请重新: python3 submit login")
+        die(f"被 Cloudflare 拦截。请重新: {SUBMIT_PYTHON_CLI} login")
     if not looks_logged_in(page, url, expect=expect) and "/login" in (url or ""):
-        die("未登录或 Cookie 已过期。请先: python3 submit login")
+        die(f"未登录或 Cookie 已过期。请先: {SUBMIT_PYTHON_CLI} login")
     if status != 200 or not _has_submit_form(page):
         die("未找到有效提交表单，请检查比赛权限或重新登录")
     return problem_url, status, url, page, [], False, "", None
@@ -4409,7 +4421,7 @@ def _submit_codeforces(
 ) -> Optional[str]:
     csrf = extract_csrf(page) or extract_token(page)
     if not csrf:
-        die("没有拿到 CSRF token。请先: python3 submit login cf")
+        die(f"没有拿到 CSRF token。请先: {SUBMIT_PYTHON_CLI} login cf")
     opts = parse_select_options(page, "programTypeId")
     parsed_field, parsed_opts = collect_language_options(page)
     if parsed_opts:
@@ -4457,7 +4469,7 @@ def _submit_codeforces(
     if err:
         die(f"提交被拒绝: {err}")
     if "/enter" in (resp_url or ""):
-        die("提交时登录已失效，请 python3 submit login cf")
+        die(f"提交时登录已失效，请 {SUBMIT_PYTHON_CLI} login cf")
     ok_submit = False
     if status in (301, 302, 303) and "/my" in (resp_url or ""):
         ok_submit = True
@@ -4481,7 +4493,7 @@ def _submit_codeforces(
         die(
             "没有确认提交成功。\n"
             f"HTTP {status}  {resp_url}\n"
-            f"请先 python3 submit status 或打开 {board}"
+            f"请先 {SUBMIT_PYTHON_CLI} status 或打开 {board}"
         )
     if sid:
         remember_submit(contest_path, contest, str(problem.get("id") or letter), sid)
@@ -4518,7 +4530,7 @@ def cmd_submit(args: argparse.Namespace) -> None:
     contest_path, contest = require_contest()
     problems = contest.get("problems") or {}
     if not problems:
-        die("比赛配置里没有题目。请先: python3 submit 1234")
+        die(f"比赛配置里没有题目。请先: {SUBMIT_PYTHON_CLI} 1234")
     src = resolve_source(args.file)
     letter = letter_from_filename(src, problems, args.problem)
     problem = problems[letter]
@@ -4607,7 +4619,7 @@ def cmd_submit(args: argparse.Namespace) -> None:
     if not is_codeforces(contest.get("site") or ""):
         current_user = extract_username(page) or expect
         if not current_user:
-            die("无法确定提交账号，请重新运行 ./submit login")
+            die(f"无法确定提交账号，请重新运行 {SUBMIT_CLI} login")
         contest["username"] = current_user
     info("正在读取提交前记录...")
     try:
@@ -4697,7 +4709,7 @@ def _submit_qoj(client, contest_path, contest, problem, code, suffix, explicit_l
         warn("提交响应中断，正在核对记录；不会重复发送代码")
         client._rebuild_opener()
     if "/login" in response_url:
-        die("提交时登录已失效，请运行 ./submit login")
+        die(f"提交时登录已失效，请运行 {SUBMIT_CLI} login")
     errors = re.findall(r'<div\b[^>]*class=["\'][^"\']*alert-danger[^"\']*["\'][^>]*>(.*?)</div>', response, re.I | re.S)
     if errors and status < 500:
         die("提交被拒绝: " + " / ".join(strip_html(x) for x in errors))
@@ -4715,7 +4727,7 @@ def _submit_qoj(client, contest_path, contest, problem, code, suffix, explicit_l
     elif acknowledged:
         ok("服务器已接收提交")
     else:
-        die(f"暂时无法确认提交结果（HTTP {status}）。请先 ./submit status 或打开 {board} 核对，避免重复提交")
+        die(f"暂时无法确认提交结果（HTTP {status}）。请先 {SUBMIT_CLI} status 或打开 {board} 核对，避免重复提交")
     info(f"评测结果见 {board}")
     return sid
 
@@ -4790,7 +4802,7 @@ def watch_submission(client, contest: dict, sid: str, timeout: float = 300) -> b
         remaining = deadline - time.monotonic()
         if remaining > 0:
             time.sleep(min(2, remaining))
-    warn(f"等待超时，#{sid} 尚未取得最终结果；可用 ./submit watch {sid} 继续查询")
+    warn(f"等待超时，#{sid} 尚未取得最终结果；可用 {SUBMIT_CLI} watch {sid} 继续查询")
     return False
 
 
@@ -4811,17 +4823,18 @@ def cmd_watch(args: argparse.Namespace) -> None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="submit",
-        description="QOJ / Codeforces 命令行提交: ./submit a.cpp",
+        description=f"QOJ / Codeforces 命令行提交: {SUBMIT_CLI} a.cpp",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""例子:
-  python3 submit login
-  python3 submit login cf
-  python3 submit qoj
-  python3 submit cf
-  python3 submit 1234
-  python3 submit 2044
-  python3 submit a.cpp
-  python3 submit status
+        epilog=f"""例子:
+  {SUBMIT_PYTHON_CLI} login
+  {SUBMIT_PYTHON_CLI} login cf
+  {SUBMIT_PYTHON_CLI} check
+  {SUBMIT_PYTHON_CLI} qoj
+  {SUBMIT_PYTHON_CLI} cf
+  {SUBMIT_PYTHON_CLI} 1234
+  {SUBMIT_PYTHON_CLI} 2044
+  {SUBMIT_PYTHON_CLI} a.cpp
+  {SUBMIT_PYTHON_CLI} status
 """,
     )
     p.add_argument("--debug", action="store_true", help="打印 HTTP 请求")
@@ -4841,7 +4854,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     po = sub.add_parser("logout", help="退出本地登录，以便换账号")
     po.add_argument("oj", nargs="?", default=None, help="qoj 或 cf")
-    who = sub.add_parser("whoami", help="立即显示本地账号")
+    who = sub.add_parser("whoami", aliases=["check"], help="显示本地账号，或用 check 联网验证")
     who.add_argument("--check", action="store_true", help="联网验证登录状态")
     who.add_argument("--timeout", type=float, default=15, help="在线验证总预算（秒），默认 15")
 
@@ -4870,7 +4883,7 @@ def looks_like_submit_target(arg: str) -> bool:
         return False
     commands = {
         "login", "logout", "init", "contest", "problems", "list", "status",
-        "watch", "whoami", "help", "cf", "codeforces", "gym", "qoj", "oj",
+        "watch", "whoami", "check", "help", "cf", "codeforces", "gym", "qoj", "oj",
     }
     if arg in commands:
         return False
@@ -4917,11 +4930,11 @@ def main(argv: Optional[List[str]] = None) -> None:
         rest = argv[1:]
         if not rest:
             if argv[0] == "gym":
-                die("用法: ./submit gym <比赛id>")
+                die(f"用法: {SUBMIT_CLI} gym <比赛id>")
             select_oj(alias)
             return
         if not re.fullmatch(r"\d+", rest[0]):
-            die("用法: ./submit cf <比赛id>   或   ./submit gym <比赛id>")
+            die(f"用法: {SUBMIT_CLI} cf <比赛id>   或   {SUBMIT_CLI} gym <比赛id>")
         uid = rest[0]
         rest = rest[1:]
         template = "--template" in rest
@@ -4970,7 +4983,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         cmd_login(args)
     elif args.cmd == "logout":
         cmd_logout(args)
-    elif args.cmd == "whoami":
+    elif args.cmd in ("whoami", "check"):
+        args.check = args.check or args.cmd == "check"
         cmd_whoami(args)
     elif args.cmd == "oj":
         cmd_oj(args)

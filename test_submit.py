@@ -26,6 +26,53 @@ def contest(cf=False):
 
 
 class RegressionTests(unittest.TestCase):
+    def test_chromium_login_reads_cookies_for_selected_site(self):
+        site = 'https://qoj.ac'
+        page_url = site + '/login'
+        targets = [
+            {'type': 'page', 'url': 'https://example.com/qoj', 'webSocketDebuggerUrl': 'ws://other'},
+            {'type': 'page', 'url': page_url, 'webSocketDebuggerUrl': 'ws://judge'},
+        ]
+        connection = Mock()
+        rpc = Mock(side_effect=[
+            {'result': {'cookies': [{'name': 'UOJSESSID', 'value': 'session'}]}},
+            {'result': {'result': {'value': 'Chrome'}}},
+            {'result': {'result': {'value': '<html></html>'}}},
+        ])
+        connect = Mock(return_value=connection)
+        with patch.dict(g, _cdp_http_json=Mock(return_value=targets), _ws_connect=connect, _cdp_rpc=rpc):
+            cookie, _, _ = ns['_cdp_harvest'](1234, site)
+        connect.assert_called_once_with('ws://judge')
+        rpc.assert_any_call(connection, 1, 'Network.getCookies', {'urls': [site + '/', page_url]})
+        self.assertEqual(cookie, 'UOJSESSID=session')
+
+    def test_check_dispatches_to_online_account_check(self):
+        check = Mock()
+        with patch.dict(g, cmd_whoami=check), patch('builtins.input') as read_input:
+            ns['main'](['check', '--timeout', '5'])
+        args = check.call_args.args[0]
+        self.assertTrue(args.check)
+        self.assertEqual(args.timeout, 5)
+        read_input.assert_not_called()
+
+    def test_local_ua_server_ignores_connection_resets(self):
+        server, _ = ns['_start_ua_sniffer']()
+        try:
+            with patch('socketserver.BaseServer.handle_error') as report_error:
+                try:
+                    raise ConnectionResetError(10054, 'connection reset')
+                except ConnectionResetError:
+                    server.handle_error(None, ('127.0.0.1', 1234))
+                report_error.assert_not_called()
+                try:
+                    raise ValueError('unexpected handler error')
+                except ValueError:
+                    server.handle_error(None, ('127.0.0.1', 1234))
+                report_error.assert_called_once()
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_verdicts(self):
         for raw, expected in [('Accepted', 'AC'), ('WRONG_ANSWER', 'WA'), ('Time limit exceeded on test 8', 'TLE'), ('Memory Limit Exceeded', 'MLE'), ('Runtime error on test 2', 'RE'), ('Compilation error', 'CE'), ('Output limit exceeded', 'OLE'), ('Reject on test 4', 'REJECT'), ('Running on test 5', 'JUDGING'), ('Waiting', 'PENDING'), ('WA on test 6', 'WA')]:
             with self.subTest(raw=raw):

@@ -31,6 +31,20 @@ python3 submit login
 
 未安装 selenium 时，用 `python3 submit login --manual` 粘贴 Cookie。
 
+### Windows（PowerShell）
+
+安装 Python 3.8+ 和 Chrome，然后在仓库目录运行：
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+$env:Path = "$PWD;$env:Path"
+submit login
+submit check
+```
+
+把仓库目录加入用户 `Path` 后，也可以在新终端的比赛目录直接用 `submit`。Windows 登录配置位于 `%APPDATA%\qoj-xcpc\config.json`，Chrome 登录窗口使用独立的浏览器配置。
+
 ## 使用
 
 ### 1. 选择 OJ 并登录（做一次）
@@ -103,6 +117,7 @@ Cookie 和 User-Agent 保存在 `~/.config/qoj-xcpc/config.json`，各 OJ 分开
 ./submit status -n 20 # 只显示最近 20 条
 ./submit whoami       # 立即显示本地账号（不联网）
 ./submit whoami --check # 联网检查登录是否有效
+./submit check        # 同 whoami --check
 ```
 
 `status` 仅显示当前账号在本场比赛中的提交，默认抓取所有分页，按提交号从新到旧排列。每条输出提交 ID、题号、状态、提交时间四列。提交时间保留网页所显示的时间，不转换时区，无法解析时显示 `-`。不显示题目名字、失败测试点、运行耗时或内存。支持 QOJ 和 Codeforces；`-n 0` 表示全部。登录失效、页面被拦截或抓取失败会报错，不会误报为“没有提交”。
